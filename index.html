@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hue Sequencer</title>
+<style>
+:root{--bg:#14161d;--card:#1e222c;--line:#323848;--text:#eceff6;--mute:#98a1b8;--accent:#ffb84d;--bad:#ff6b6b;color-scheme:dark}
+@media (prefers-color-scheme:light){:root{--bg:#f3f4f8;--card:#fff;--line:#d3d7e3;--text:#171a24;--mute:#5d667c;--accent:#b86a00;--bad:#c02828;color-scheme:light}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif;padding:12px;max-width:640px;margin:auto}
+h1{font-size:22px;margin:4px 0 12px}
+h2{font-size:16px;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+input,select,button{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:40px}
+input[type=color]{padding:2px;width:44px;min-height:40px}
+input[type=range]{padding:0;width:100%}
+button{cursor:pointer}
+button.main{background:var(--accent);color:#14161d;border-color:var(--accent);font-weight:700}
+button.stop{border-color:var(--bad);color:var(--bad)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+.row>*{flex:1 1 auto}
+.row>button,.row>label{flex:0 0 auto}
+.step{border-top:1px solid var(--line);padding:10px 0;display:grid;grid-template-columns:70px 1fr 1fr;gap:8px;align-items:center}
+.step.live{background:color-mix(in srgb,var(--accent) 18%,transparent)}
+.step .full{grid-column:1/-1;display:flex;gap:8px;align-items:center}
+.step label{color:var(--mute);font-size:13px}
+.msg{color:var(--mute);font-size:14px;min-height:20px}
+.msg.err{color:var(--bad)}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<h1>Hue Sequencer</h1>
+
+<section>
+  <h2>Bridge</h2>
+  <div class="row">
+    <input id="ip" placeholder="Bridge IP, e.g. 192.168.1.23" inputmode="decimal">
+    <input id="key" placeholder="Your username key">
+  </div>
+  <div class="row">
+    <button id="load">Load my lights</button>
+    <button id="cert">Accept bridge certificate</button>
+  </div>
+  <div class="msg" id="bmsg">First time: tap "Accept bridge certificate", accept the warning, come back, then "Load my lights".</div>
+</section>
+
+<section>
+  <h2>Sequence</h2>
+  <div class="row">
+    <select id="saved"></select>
+    <button id="new">New</button>
+    <button id="del">Delete</button>
+  </div>
+  <div class="row">
+    <input id="name" placeholder="Name">
+    <button id="save">Save</button>
+  </div>
+  <div id="steps"></div>
+  <div class="row">
+    <button id="add">+ Add step</button>
+    <button id="dup">Duplicate last</button>
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="loop" style="min-height:0"> Loop</label>
+    <button class="main" id="play">Play</button>
+    <button class="stop" id="stop">Stop</button>
+  </div>
+  <div class="msg" id="msg"></div>
+  <small>Time is in seconds from the start (0.1 steps). Keep commands at least 0.1 s apart; the bridge handles about 10 per second.</small>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+let lights = {};            // {id: name}
+let steps = [];             // {t, light, on, color, bri, fade}
+let timers = [], running = false;
+
+function store(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+function fetchStore(k, d){ try{ const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch(e){ return d; } }
+
+let lib = fetchStore('hue_lib', {});
+$('ip').value = fetchStore('hue_ip', '');
+$('key').value = fetchStore('hue_key', '');
+lights = fetchStore('hue_lights', {});
+
+function base(){ return `https://${$('ip').value.trim()}/api/${$('key').value.trim()}`; }
+function say(el, text, err){ el.textContent = text; el.className = 'msg' + (err ? ' err' : ''); }
+
+function hexToHueSat(hex){
+  const r = parseInt(hex.slice(1,3),16)/255, g = parseInt(hex.slice(3,5),16)/255, b = parseInt(hex.slice(5,7),16)/255;
+  const mx = Math.max(r,g,b), mn = Math.min(r,g,b), d = mx - mn;
+  let h = 0;
+  if(d){ if(mx===r) h = ((g-b)/d)%6; else if(mx===g) h = (b-r)/d+2; else h = (r-g)/d+4; h *= 60; if(h<0) h += 360; }
+  const s = mx ? d/mx : 0;
+  return { hue: Math.round(h/360*65535), sat: Math.round(s*254) };
+}
+
+function stateFor(s){
+  const fade = Math.round((parseFloat(s.fade)||0)*10);
+  if(!s.on) return { on:false, transitiontime:fade };
+  const {hue, sat} = hexToHueSat(s.color);
+  return { on:true, bri:Number(s.bri), hue, sat, transitiontime:fade };
+}
+
+async function send(s){
+  try{
+    const r = await fetch(`${base()}/lights/${s.light}/state`, {method:'PUT', body:JSON.stringify(stateFor(s))});
+    const j = await r.json();
+    if(j[0] && j[0].error) say($('msg'), 'Bridge error: ' + j[0].error.description, true);
+  }catch(e){ say($('msg'), 'Could not reach the bridge. Check IP, key, Wi-Fi and the certificate.', true); }
+}
+
+function lightOptions(sel){
+  const ids = Object.keys(lights);
+  if(!ids.length) return `<option value="${sel||1}">Light ${sel||1}</option>`;
+  return ids.map(id=>`<option value="${id}" ${id==sel?'selected':''}>${id}: ${lights[id]}</option>`).join('');
+}
+
+function render(){
+  $('steps').innerHTML = steps.map((s,i)=>`
+    <div class="step" id="st${i}">
+      <input type="number" step="0.1" min="0" value="${s.t}" data-i="${i}" data-k="t" aria-label="Time in seconds">
+      <select data-i="${i}" data-k="light" aria-label="Light">${lightOptions(s.light)}</select>
+      <select data-i="${i}" data-k="on" aria-label="Action">
+        <option value="1" ${s.on?'selected':''}>Turn on</option>
+        <option value="0" ${!s.on?'selected':''}>Turn off</option>
+      </select>
+      ${s.on?`<div class="full"><input type="color" value="${s.color}" data-i="${i}" data-k="color" aria-label="Colour">
+        <input type="range" min="1" max="254" value="${s.bri}" data-i="${i}" data-k="bri" aria-label="Brightness"></div>`:''}
+      <div class="full"><label>Fade (s)</label><input type="number" step="0.1" min="0" value="${s.fade}" data-i="${i}" data-k="fade" style="width:80px">
+        <button data-rm="${i}" style="margin-left:auto">Remove</button></div>
+    </div>`).join('') || '<div class="msg">No steps yet. Tap "+ Add step".</div>';
+}
+
+$('steps').addEventListener('change', e=>{
+  const t = e.target, i = t.dataset.i;
+  if(i===undefined) return;
+  const k = t.dataset.k;
+  steps[i][k] = k==='on' ? t.value==='1' : (k==='light'||k==='color') ? t.value : Number(t.value);
+  if(k==='on') render();
+});
+$('steps').addEventListener('click', e=>{
+  const rm = e.target.dataset.rm;
+  if(rm!==undefined){ steps.splice(Number(rm),1); render(); }
+});
+
+function newStep(prev){
+  return prev ? {...prev, t: Math.round((prev.t+0.3)*10)/10}
+              : {t:0, light:Object.keys(lights)[0]||1, on:true, color:'#ff0000', bri:254, fade:0};
+}
+$('add').onclick = ()=>{ steps.push(newStep(steps[steps.length-1])); render(); };
+$('dup').onclick = $('add').onclick;
+
+function stop(){ timers.forEach(clearTimeout); timers = []; running = false; document.querySelectorAll('.live').forEach(x=>x.classList.remove('live')); }
+$('stop').onclick = ()=>{ stop(); say($('msg'),'Stopped.'); };
+
+function runOnce(){
+  const sorted = steps.map((s,i)=>({s,i})).sort((a,b)=>a.s.t-b.s.t);
+  const t0 = performance.now();
+  sorted.forEach(({s,i})=>{
+    const wait = Math.max(0, s.t*1000 - (performance.now()-t0));
+    timers.push(setTimeout(()=>{
+      if(!running) return;
+      send(s);
+      const el = $('st'+i); if(el){ el.classList.add('live'); setTimeout(()=>el.classList.remove('live'),250); }
+    }, wait));
+  });
+  const end = (sorted.length ? sorted[sorted.length-1].s.t : 0)*1000 + 300;
+  timers.push(setTimeout(()=>{
+    if(!running) return;
+    if($('loop').checked) runOnce(); else { running = false; say($('msg'),'Done.'); }
+  }, end));
+}
+$('play').onclick = ()=>{
+  if(!steps.length) return say($('msg'),'Add a step first.', true);
+  if(!$('ip').value || !$('key').value) return say($('msg'),'Enter the bridge IP and key first.', true);
+  stop(); running = true; say($('msg'),'Playing...'); runOnce();
+};
+
+function refreshSaved(sel){
+  const names = Object.keys(lib);
+  $('saved').innerHTML = '<option value="">Unsaved</option>' + names.map(n=>`<option ${n===sel?'selected':''}>${n}</option>`).join('');
+}
+$('saved').onchange = ()=>{
+  const n = $('saved').value;
+  if(n && lib[n]){ steps = JSON.parse(JSON.stringify(lib[n])); $('name').value = n; render(); }
+};
+$('save').onclick = ()=>{
+  const n = $('name').value.trim();
+  if(!n) return say($('msg'),'Give the sequence a name first.', true);
+  lib[n] = JSON.parse(JSON.stringify(steps)); store('hue_lib', lib); refreshSaved(n); say($('msg'),`Saved "${n}".`);
+};
+$('del').onclick = ()=>{
+  const n = $('saved').value; if(!n) return;
+  delete lib[n]; store('hue_lib', lib); refreshSaved(); say($('msg'),`Deleted "${n}".`);
+};
+$('new').onclick = ()=>{ stop(); steps = []; $('name').value=''; refreshSaved(); render(); };
+
+['ip','key'].forEach(id=>$(id).addEventListener('change', ()=>store('hue_'+id, $(id).value.trim())));
+$('cert').onclick = ()=>{
+  const ip = $('ip').value.trim();
+  if(!ip) return say($('bmsg'),'Enter the bridge IP first.', true);
+  window.open(`https://${ip}/api/config`, '_blank');
+};
+$('load').onclick = async ()=>{
+  try{
+    const r = await fetch(base()+'/lights'); const j = await r.json();
+    if(j[0] && j[0].error) return say($('bmsg'),'Bridge error: '+j[0].error.description, true);
+    lights = {}; Object.entries(j).forEach(([id,l])=>lights[id]=l.name);
+    store('hue_lights', lights); say($('bmsg'),`Found ${Object.keys(lights).length} lights.`); render();
+  }catch(e){ say($('bmsg'),'Could not reach the bridge. Tap "Accept bridge certificate" first, and check the IP and Wi-Fi.', true); }
+};
+
+refreshSaved(); render();
+</script>
+</body>
+</html>
